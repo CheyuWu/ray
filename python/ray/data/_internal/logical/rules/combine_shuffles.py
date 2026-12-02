@@ -84,6 +84,8 @@ class CombineShuffles(Rule):
                 aggs=op.aggs,
                 input_dependencies=[input_op.input_dependencies[0]],
                 num_partitions=op.num_partitions,
+                mode=op.mode,
+                output_schema=op.output_schema,
             )
         elif isinstance(input_op, StreamingRepartition) and isinstance(op, Repartition):
             return Repartition(

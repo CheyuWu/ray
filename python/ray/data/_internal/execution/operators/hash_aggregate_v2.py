@@ -351,6 +351,101 @@ def _key_and_target_columns(
     return columns
 
 
+def _partial_state_columns(specs: List[ArrowAggSpec]) -> List[Tuple[str, ...]]:
+    """Each agg's partial-state column names, ``__agg{i}_{component}``."""
+    comps: List[Tuple[str, ...]] = []
+    for i, spec in enumerate(specs):
+        comps.append(tuple(f"__agg{i}_{c}" for c in spec.components))
+    return comps
+
+
+def _partial_state_specs(
+    key_columns: Tuple[str, ...],
+    aggregation_fns: Tuple["AggregateFn", ...],
+) -> Optional[Tuple[Tuple["AggregateFnV2", ...], List[ArrowAggSpec]]]:
+    """The aggs and their specs if the aggregation can be split into a
+    ``PartialAggregate`` and an ``Aggregate`` in FINAL mode, else None.
+
+    The partial blocks go through another operator (a join) before they are
+    merged, so they all need one layout. That takes aggs whose state Arrow
+    kernels merge (``merge_specs``), for every column type (``supports_type``
+    sends a block to the Python engine, which has another layout), and which
+    can turn a raw row into state without hashing (``raw_to_partial``).
+    """
+    unpacked = _agg_specs(aggregation_fns)
+    if unpacked is None or not key_columns:
+        return None
+    aggs, specs = unpacked
+    for spec in specs:
+        if (
+            spec.merge_specs is None
+            or spec.raw_to_partial is None
+            or spec.supports_type is not None
+        ):
+            return None
+    return aggs, specs
+
+
+def _make_partial_aggregating_block_fn(
+    key_columns: Tuple[str, ...],
+    aggregation_fns: Tuple["AggregateFn", ...],
+    policy: Optional[PartialAggPolicy] = None,
+) -> Optional[Callable[[pa.Table], pa.Table]]:
+    """Per-block partial aggregation for a ``PartialAggregate``, or None if
+    the aggregation isn't supported (see ``_partial_state_specs``).
+
+    Every output block has the partial-state layout: the keys, then each agg's
+    ``__agg{i}_*`` columns. The map side of a group-by's own shuffle may ship
+    raw rows instead, because its reducer tells the two apart; these blocks
+    feed a join. ``policy`` is the same as for that map side, ``None`` meaning
+    always aggregate.
+    """
+    unpacked = _partial_state_specs(key_columns, aggregation_fns)
+    if unpacked is None:
+        return None
+    aggs, specs = unpacked
+    keys = list(key_columns)
+
+    def _partial_aggregate(block: pa.Table) -> pa.Table:
+        block_schema = BlockAccessor.for_block(block).schema()
+        for agg in aggs:
+            agg._validate(block_schema)
+        if _should_skip_partial_aggregation(block, keys, policy):
+            # Nearly unique keys: one state row per input row, no hashing.
+            return _raw_rows_to_partials(block, keys, aggs, specs)
+        # An empty block comes out empty, with the state columns.
+        partials, _ = _aggregate_raw_rows(block, keys, aggs, specs)
+        return partials
+
+    return _partial_aggregate
+
+
+def _make_partial_state_transformer(
+    key_columns: Tuple[str, ...],
+    aggregation_fns: Tuple["AggregateFn", ...],
+) -> Optional[BlockTransformer]:
+    """Map side of the shuffle of an ``Aggregate`` in FINAL mode, or None if
+    the aggregation isn't supported (see ``_partial_state_specs``).
+
+    The input already holds partial state, so this only prunes it to the keys
+    and state columns. The regular reduce function merges and finalizes them.
+    """
+    unpacked = _partial_state_specs(key_columns, aggregation_fns)
+    if unpacked is None:
+        return None
+    _, specs = unpacked
+    columns = list(key_columns)
+    for agg_comps in _partial_state_columns(specs):
+        columns.extend(agg_comps)
+
+    def _select_partial_state(block: pa.Table) -> pa.Table:
+        if block.num_rows == 0:
+            return block
+        return block.select(columns)
+
+    return _select_partial_state
+
+
 # A one-phase aggregation task peaks at ~3-7x the bytes it outputs (measured).
 # Its input blocks are read zero-copy from the object store, so the heap is
 # Arrow's group_by working set (hash table, per-group accumulators, result
@@ -404,6 +499,45 @@ def _make_complete_aggregating_block_fn(
         yield _finalize_aggregates(aggregated, keys, aggs, specs, comps)
 
     return _aggregate
+
+
+def _make_complete_merging_block_fn(
+    key_columns: Tuple[str, ...],
+    aggregation_fns: Tuple["AggregateFn", ...],
+) -> Optional[Callable[[Iterable[Block], "TaskContext"], Iterable[Block]]]:
+    """One-pass merge and finalize of a task's whole input of partial state
+    (an ``Aggregate`` in FINAL mode), or None if the aggregation isn't
+    supported (see ``_partial_state_specs``).
+
+    Like ``_make_complete_aggregating_block_fn``, only correct when all rows
+    of a group reach the same task, e.g. whole hash partitions.
+    """
+    unpacked = _partial_state_specs(key_columns, aggregation_fns)
+    if unpacked is None:
+        return None
+    aggs, specs = unpacked
+    keys = list(key_columns)
+    comps = _partial_state_columns(specs)
+    # Buffer only the keys and the state columns.
+    columns = list(key_columns)
+    for agg_comps in comps:
+        columns.extend(agg_comps)
+
+    def _merge(blocks: Iterable[Block], ctx: "TaskContext") -> Iterable[Block]:
+        tables: List[pa.Table] = []
+        for block in blocks:
+            table = BlockAccessor.for_block(block).to_arrow()
+            if table.num_rows > 0:
+                tables.append(table.select(columns))
+        if not tables:
+            # No rows, no groups: emit nothing, like the shuffle's reduce.
+            return
+        merged = _merge_partials(
+            concat(tables, promote_types=True), keys, aggs, specs, comps
+        )
+        yield _finalize_aggregates(merged, keys, aggs, specs, comps)
+
+    return _merge
 
 
 def _python_aggregate(

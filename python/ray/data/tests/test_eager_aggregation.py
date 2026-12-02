@@ -1,0 +1,541 @@
+from typing import Callable, List, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pytest
+
+import ray
+from ray.data._internal.execution.interfaces import TaskContext
+from ray.data._internal.execution.operators.hash_aggregate_v2 import (
+    PartialAggMode,
+    PartialAggPolicy,
+    _make_complete_aggregating_block_fn,
+    _make_complete_merging_block_fn,
+    _make_partial_aggregating_block_fn,
+    _make_partial_state_transformer,
+)
+from ray.data._internal.logical.interfaces import LogicalOperator, LogicalPlan
+from ray.data._internal.logical.operators import (
+    Aggregate,
+    AggregateMode,
+    Filter,
+    Join,
+    Limit,
+    PartialAggregate,
+)
+from ray.data._internal.logical.optimizers import (
+    LogicalOptimizer,
+    get_execution_plan,
+)
+from ray.data._internal.logical.rules import EagerAggregation
+from ray.data.aggregate import (
+    AbsMax,
+    AggregateFn,
+    Count,
+    Max,
+    Mean,
+    Min,
+    MissingValuePercentage,
+    Std,
+    Sum,
+    ZeroPercentage,
+)
+from ray.data.context import DataContext, ShuffleStrategy
+from ray.data.dataset import Dataset
+from ray.data.expressions import col, random
+from ray.data.tests.conftest import *  # noqa: F401, F403
+from ray.tests.conftest import *  # noqa: F401, F403
+
+NUM_PARTITIONS = 4
+NUM_ORDERS = 60
+NUM_LINES = 600
+GROUP_KEYS = ["o_key", "o_date", "o_prio"]
+REVENUE = col("l_price") * (1 - col("l_disc"))
+
+ALL_SUPPORTED_AGGS = (
+    Sum(on="revenue"),
+    Mean(on="revenue"),
+    Count(),
+    Count(on="revenue", ignore_nulls=True, alias_name="non_null"),
+    Min(on="revenue"),
+    Max(on="revenue"),
+    Sum(on="revenue", ignore_nulls=False, alias_name="strict_sum"),
+    MissingValuePercentage(on="revenue"),
+    ZeroPercentage(on="revenue"),
+)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def shuffle_v2(ray_start_2_cpus_shared, restore_data_context):
+    ctx = DataContext.get_current()
+    ctx.shuffle_strategy = ShuffleStrategy.SHUFFLE_V2
+    # One map task per block, so partitions get several shards.
+    ctx.shuffle_input_batch_bytes = 0
+    yield ctx
+
+
+@pytest.fixture(params=[False, True], ids=["object_store", "disk"])
+def shuffle_v2_method(request, shuffle_v2):
+    shuffle_v2.use_disk_based_hash_shuffle = request.param
+    yield shuffle_v2
+
+
+def _from_table(table: pa.Table, num_blocks: int = 6) -> Dataset:
+    """Arrow blocks whose schema is known at plan time, like a Parquet read."""
+    chunks = np.array_split(np.arange(table.num_rows), num_blocks)
+    return ray.data.from_arrow([table.take(idx) for idx in chunks])
+
+
+def _orders_table() -> pa.Table:
+    keys = np.arange(NUM_ORDERS)
+    return pa.table({"o_key": keys, "o_date": keys % 7, "o_prio": keys % 3})
+
+
+def _lineitem_table() -> pa.Table:
+    """Ten lines per key on average, in no key order, so a key's lines are
+    spread over the blocks. Half of the keys have no order, and some prices
+    are null."""
+    rng = np.random.default_rng(0)
+    return pa.table(
+        {
+            "l_key": rng.integers(0, 2 * NUM_ORDERS, NUM_LINES),
+            "l_price": pa.array(
+                rng.integers(0, 100, NUM_LINES).astype(np.float64),
+                mask=rng.random(NUM_LINES) < 0.1,
+            ),
+            "l_disc": rng.integers(0, 4, NUM_LINES) / 4,
+            "l_flag": rng.integers(0, 3, NUM_LINES),
+        }
+    )
+
+
+def _orders() -> Dataset:
+    return _from_table(_orders_table())
+
+
+def _lineitem() -> Dataset:
+    return _from_table(_lineitem_table())
+
+
+def _join(
+    left: Optional[Dataset] = None,
+    right: Optional[Dataset] = None,
+    join_type: str = "inner",
+) -> Dataset:
+    """Orders joined to their lines on ``o_key = l_key``, as in TPC-H q3."""
+    return (_orders() if left is None else left).join(
+        _lineitem() if right is None else right,
+        join_type=join_type,
+        num_partitions=NUM_PARTITIONS,
+        on=("o_key",),
+        right_on=("l_key",),
+    )
+
+
+def _q3(*aggs: AggregateFn, num_partitions: Optional[int] = None) -> Dataset:
+    """Revenue per order: the aggregation reads a column computed from the
+    join's right input only."""
+    aggs = aggs or (Sum(on="revenue", alias_name="revenue"),)
+    return (
+        _join()
+        .with_column("revenue", REVENUE)
+        .groupby(GROUP_KEYS, num_partitions=num_partitions)
+        .aggregate(*aggs)
+    )
+
+
+def _column_names(op: LogicalOperator) -> List[str]:
+    schema = op.infer_schema()
+    assert schema is not None
+    return list(schema.names)
+
+
+def _optimized_dag(ds: Dataset) -> LogicalOperator:
+    plan = LogicalOptimizer().optimize(ds._logical_plan)
+    assert isinstance(plan, LogicalPlan)
+    return plan.dag
+
+
+def _physical_op_names(ds: Dataset) -> List[str]:
+    physical_plan, _ = get_execution_plan(ds._logical_plan)
+    return [op.name for op in physical_plan.dag.post_order_iter()]
+
+
+def _partial_aggregates(ds: Dataset) -> List[PartialAggregate]:
+    return [
+        op
+        for op in _optimized_dag(ds).post_order_iter()
+        if isinstance(op, PartialAggregate)
+    ]
+
+
+def _without_rule(build: Callable[[], Dataset]) -> Dataset:
+    """``build()`` as the expected result: the rule only rewrites under
+    SHUFFLE_V2, so another strategy runs the plan as written. A dataset keeps
+    the context it was created with."""
+    ctx = DataContext.get_current()
+    previous = ctx.shuffle_strategy
+    ctx.shuffle_strategy = ShuffleStrategy.HASH_SHUFFLE
+    try:
+        ds = build()
+    finally:
+        ctx.shuffle_strategy = previous
+    assert not _partial_aggregates(ds)
+    return ds
+
+
+def _assert_same_result(actual: Dataset, expected: Dataset, keys: List[str]) -> None:
+    """Same schema and rows. The two plans add floats in a different order, so
+    values are compared with a tolerance."""
+    assert actual.schema().base_schema.equals(expected.schema().base_schema)
+    actual_df = actual.to_pandas().sort_values(keys).reset_index(drop=True)
+    expected_df = expected.to_pandas().sort_values(keys).reset_index(drop=True)
+    assert len(expected_df) > 0
+    pd.testing.assert_frame_equal(actual_df, expected_df, check_exact=False)
+
+
+# ---------------------------------------------------------------------------
+# End to end: the rewritten query returns the same rows
+# ---------------------------------------------------------------------------
+
+
+def test_q3_matches_pandas(shuffle_v2):
+    """Checks the rewritten plan against a result computed without Ray."""
+    ds = _q3()
+    assert len(_partial_aggregates(ds)) == 1
+
+    joined = (
+        _orders_table()
+        .to_pandas()
+        .merge(_lineitem_table().to_pandas(), left_on="o_key", right_on="l_key")
+    )
+    joined["revenue"] = joined["l_price"] * (1 - joined["l_disc"])
+    expected = joined.groupby(GROUP_KEYS)["revenue"].sum(min_count=1).reset_index()
+    actual = ds.to_pandas().sort_values(GROUP_KEYS).reset_index(drop=True)
+    # Ray returns pyarrow-backed dtypes, pandas numpy ones.
+    pd.testing.assert_frame_equal(
+        actual, expected, check_dtype=False, check_exact=False
+    )
+
+
+@pytest.mark.parametrize(
+    "build,keys",
+    [
+        pytest.param(lambda: _q3(*ALL_SUPPORTED_AGGS), GROUP_KEYS, id="every_agg"),
+        # The aggregated input is the join's left one.
+        pytest.param(
+            lambda: _lineitem()
+            .join(
+                _orders(),
+                on=("l_key",),
+                right_on=("o_key",),
+                join_type="inner",
+                num_partitions=NUM_PARTITIONS,
+            )
+            .groupby(["l_key", "o_date"])
+            .aggregate(Mean(on="l_price"), Count()),
+            ["l_key", "o_date"],
+            id="left_input",
+        ),
+        # A group-by key from the aggregated input rides along as a key, and
+        # no Project sits between the join and the group-by.
+        pytest.param(
+            lambda: _join().groupby(["o_key", "l_flag"]).aggregate(Max(on="l_price")),
+            ["o_key", "l_flag"],
+            id="key_from_aggregated_input",
+        ),
+        # Both inputs name the key alike.
+        pytest.param(
+            lambda: _orders()
+            .rename_columns({"o_key": "key"})
+            .join(
+                _lineitem().rename_columns({"l_key": "key"}),
+                on=("key",),
+                join_type="inner",
+                num_partitions=NUM_PARTITIONS,
+            )
+            .groupby(["key"])
+            .aggregate(Sum(on="l_price")),
+            ["key"],
+            id="same_key_name",
+        ),
+        # Every order twice: each partial row joins two orders.
+        pytest.param(
+            lambda: _join(left=_orders().union(_orders()))
+            .groupby(["o_key"])
+            .aggregate(Sum(on="l_price"), Count()),
+            ["o_key"],
+            id="duplicate_keys_on_other_input",
+        ),
+    ],
+)
+def test_same_result(shuffle_v2, build: Callable[[], Dataset], keys: List[str]):
+    ds = build()
+    assert len(_partial_aggregates(ds)) == 1
+    _assert_same_result(ds, _without_rule(build), keys)
+
+
+def test_no_matching_rows(shuffle_v2):
+    def build() -> Dataset:
+        unmatched = _from_table(
+            _lineitem_table().set_column(
+                0, "l_key", pa.array(np.arange(NUM_LINES) + 10 * NUM_ORDERS)
+            )
+        )
+        return _join(right=unmatched).groupby(["o_key"]).aggregate(Sum(on="l_price"))
+
+    ds = build()
+    assert len(_partial_aggregates(ds)) == 1
+    assert ds.count() == 0
+    assert ds.schema().base_schema.equals(_without_rule(build).schema().base_schema)
+
+
+# ---------------------------------------------------------------------------
+# The rule: plan shape
+# ---------------------------------------------------------------------------
+
+
+def test_plan_shape(shuffle_v2):
+    """Aggregate(FINAL) -> Join -> [orders, PartialAggregate -> Project]."""
+    dag = _optimized_dag(_q3())
+
+    assert isinstance(dag, Aggregate)
+    assert dag.mode is AggregateMode.FINAL
+    assert dag.key == GROUP_KEYS
+    assert _column_names(dag) == [*GROUP_KEYS, "revenue"]
+    (join,) = dag.input_dependencies
+    assert isinstance(join, Join)
+    assert _column_names(join) == [*GROUP_KEYS, "__agg0_sum"]
+    # It reads the keys and the state columns, nothing else.
+    assert dag.required_input_columns(None) == [{*GROUP_KEYS, "__agg0_sum"}]
+
+    orders, partial = join.input_dependencies
+    assert isinstance(partial, PartialAggregate)
+    assert partial.key == ["l_key"]
+    assert list(partial.aggs) == list(dag.aggs)
+    assert _column_names(partial) == ["l_key", "__agg0_sum"]
+    # The revenue expression moved below the join with it.
+    assert _column_names(partial.input_dependencies[0]) == ["l_key", "revenue"]
+    assert not any(isinstance(op, PartialAggregate) for op in orders.post_order_iter())
+
+
+def test_rule_does_not_rewrite_its_own_output(shuffle_v2):
+    plan = LogicalOptimizer().optimize(_q3()._logical_plan)
+    assert isinstance(plan, LogicalPlan)
+    assert EagerAggregation().apply(plan) is plan
+    # A second optimizer run, e.g. schema() and then execution, changes nothing.
+    assert LogicalOptimizer().optimize(plan).dag.dag_str == plan.dag.dag_str
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        # A partial row can't stand in for an order without lines.
+        pytest.param(
+            lambda: _join(join_type="left_outer")
+            .groupby(["o_key"])
+            .aggregate(Sum(on="l_price")),
+            id="outer_join",
+        ),
+        # The group-by would shuffle again after the join.
+        pytest.param(
+            lambda: _join().groupby(["o_date"]).aggregate(Sum(on="l_price")),
+            id="keys_without_join_key",
+        ),
+        pytest.param(
+            lambda: _join()
+            .with_column("x", col("l_price") * col("o_prio"))
+            .groupby(["o_key"])
+            .aggregate(Sum(on="x")),
+            id="reads_both_inputs",
+        ),
+        # No column says which input to aggregate.
+        pytest.param(
+            lambda: _join().groupby(["o_key"]).aggregate(Count()),
+            id="count_only",
+        ),
+        # Std has no mergeable partial state.
+        pytest.param(
+            lambda: _join().groupby(["o_key"]).aggregate(Std(on="l_price")),
+            id="unsupported_agg",
+        ),
+        # random() would be drawn for other rows below the join.
+        pytest.param(
+            lambda: _join()
+            .with_column("x", col("l_price") * random())
+            .groupby(["o_key"])
+            .aggregate(Sum(on="x")),
+            id="non_idempotent_expression",
+        ),
+    ],
+)
+def test_not_applied(shuffle_v2, build: Callable[[], Dataset]):
+    dag = _optimized_dag(build())
+    assert isinstance(dag, Aggregate)
+    assert dag.mode is AggregateMode.COMPLETE
+    assert not any(isinstance(op, PartialAggregate) for op in dag.post_order_iter())
+
+
+def test_other_rules_do_not_cross_partial_aggregate(shuffle_v2):
+    """A limit or a filter above it applies to partial rows, not input rows."""
+    (partial,) = _partial_aggregates(_q3())
+    limit = Limit(limit=1, input_dependencies=[partial])
+    predicate = Filter(predicate_expr=col("l_key") > 0, input_dependencies=[partial])
+    for op in (limit, predicate):
+        dag = LogicalOptimizer().optimize(LogicalPlan(op, shuffle_v2)).dag
+        assert type(dag) is type(op)
+        assert isinstance(dag.input_dependencies[0], PartialAggregate)
+
+
+# ---------------------------------------------------------------------------
+# The physical plan
+# ---------------------------------------------------------------------------
+
+
+def test_final_aggregate_skips_its_shuffle(shuffle_v2_method):
+    """One shuffle in total (the join's); the partial aggregation fuses with
+    the maps before it."""
+
+    def build() -> Dataset:
+        return _q3(*ALL_SUPPORTED_AGGS)
+
+    ds = build()
+    names = _physical_op_names(ds)
+    # Fused with the maps before it and, with the disk shuffle, with the
+    # join's shuffle writer after it.
+    assert any("->PartialAggregate(key_columns=('l_key',))" in name for name in names)
+    assert any("mode=final" in name for name in names)
+    assert not any("HashAggregateMap" in name for name in names)
+    _assert_same_result(ds, _without_rule(build), GROUP_KEYS)
+
+
+def test_final_aggregate_with_its_own_shuffle(shuffle_v2_method):
+    """When the shuffle can't be skipped (here another partition count), its
+    map side passes the partial state on and its reducer merges it."""
+
+    def build() -> Dataset:
+        return _q3(*ALL_SUPPORTED_AGGS, num_partitions=NUM_PARTITIONS + 1)
+
+    ds = build()
+    assert len(_partial_aggregates(ds)) == 1
+    names = _physical_op_names(ds)
+    assert any("HashAggregateMap" in name for name in names)
+    assert not any("mode=final" in name for name in names)
+    _assert_same_result(ds, _without_rule(build), GROUP_KEYS)
+
+
+# ---------------------------------------------------------------------------
+# The block functions
+# ---------------------------------------------------------------------------
+
+BLOCK_AGGS = (Sum(on="v"), Mean(on="v"), Count(), Min(on="v"), Max(on="v"))
+
+
+def _block(keys: List[int], values: List[Optional[float]]) -> pa.Table:
+    return pa.table(
+        {"k": pa.array(keys, pa.int64()), "v": pa.array(values, pa.float64())}
+    )
+
+
+def _partial_fn(mode: PartialAggMode) -> Callable[[pa.Table], pa.Table]:
+    block_fn = _make_partial_aggregating_block_fn(
+        ("k",), BLOCK_AGGS, PartialAggPolicy(mode=mode, sample_rows=2)
+    )
+    assert block_fn is not None
+    return block_fn
+
+
+@pytest.mark.parametrize(
+    "mode,num_rows",
+    [
+        pytest.param(PartialAggMode.ALWAYS, 3, id="always"),
+        # Skipping keeps one row per input row.
+        pytest.param(PartialAggMode.NEVER, 4, id="never"),
+        pytest.param(PartialAggMode.ESTIMATE, 4, id="estimate"),
+    ],
+)
+def test_partial_aggregating_block_fn_has_one_layout(
+    mode: PartialAggMode, num_rows: int
+):
+    """Aggregated, skipped and empty blocks all have the state columns."""
+    block_fn = _partial_fn(mode)
+    block = _block([1, 1, 2, 3], [1.0, None, 3.0, 4.0])
+    partials = block_fn(block)
+    assert partials.column_names == [
+        "k",
+        "__agg0_sum",
+        "__agg1_sum",
+        "__agg1_count",
+        "__agg2_count",
+        "__agg3_minmax",
+        "__agg4_minmax",
+    ]
+    assert partials.num_rows == num_rows
+    empty = block_fn(block.slice(0, 0))
+    assert empty.num_rows == 0
+    assert empty.schema.equals(partials.schema)
+
+
+def test_partial_then_merge_equals_one_pass():
+    """Partial state from several blocks, merged, equals aggregating the raw
+    rows once, whichever blocks skipped aggregating."""
+    blocks = [
+        _block([1, 1, 2], [1.0, 2.0, None]),
+        _block([2, 3, 3], [4.0, None, None]),
+        _block([], []),
+    ]
+    aggregate = _partial_fn(PartialAggMode.ALWAYS)
+    skip = _partial_fn(PartialAggMode.NEVER)
+    partials = [aggregate(blocks[0]), skip(blocks[1]), aggregate(blocks[2])]
+
+    merge = _make_complete_merging_block_fn(("k",), BLOCK_AGGS)
+    one_pass = _make_complete_aggregating_block_fn(("k",), BLOCK_AGGS)
+    select = _make_partial_state_transformer(("k",), BLOCK_AGGS)
+    assert merge is not None and one_pass is not None and select is not None
+    ctx = TaskContext(task_idx=0, op_name="test")
+    (merged,) = list(merge(partials, ctx))
+    (expected,) = list(one_pass(blocks, ctx))
+    assert merged.sort_by("k").equals(expected.sort_by("k"))
+
+    # The shuffle's map side only prunes; extra columns don't reach the merge.
+    widened = partials[0].append_column("other", pa.array([0] * partials[0].num_rows))
+    assert select(widened).equals(partials[0])
+
+
+@pytest.mark.parametrize(
+    "aggs,supported",
+    [
+        pytest.param(BLOCK_AGGS, True, id="reductions"),
+        pytest.param(
+            (MissingValuePercentage(on="v"), ZeroPercentage(on="v")),
+            True,
+            id="percentages",
+        ),
+        # Std merges with grouped_merge, not Arrow kernels.
+        pytest.param((Sum(on="v"), Std(on="v")), False, id="std"),
+        # AbsMax sends some column types to the Python engine.
+        pytest.param((AbsMax(on="v"),), False, id="type_checked"),
+    ],
+)
+def test_partial_state_support(aggs: Tuple[AggregateFn, ...], supported: bool):
+    """The three builders support the same aggregations."""
+    for make in (
+        _make_partial_aggregating_block_fn,
+        _make_partial_state_transformer,
+        _make_complete_merging_block_fn,
+    ):
+        assert (make(("k",), aggs) is not None) == supported
+        # A global aggregation has no key to partition or merge by.
+        assert make((), aggs) is None
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main(["-v", __file__]))
