@@ -23,6 +23,7 @@ from ray.data._internal.logical.operators import (
     Join,
     Limit,
     PartialAggregate,
+    Project,
 )
 from ray.data._internal.logical.optimizers import (
     LogicalOptimizer,
@@ -98,7 +99,7 @@ def _orders_table() -> pa.Table:
 
 
 def _lineitem_table() -> pa.Table:
-    """Ten lines per key on average, in no key order, so a key's lines are
+    """Five lines per key on average, in no key order, so a key's lines are
     spread over the blocks. Half of the keys have no order, and some prices
     are null."""
     rng = np.random.default_rng(0)
@@ -227,7 +228,6 @@ def test_q3_matches_pandas(shuffle_v2):
 @pytest.mark.parametrize(
     "build,keys",
     [
-        pytest.param(lambda: _q3(*ALL_SUPPORTED_AGGS), GROUP_KEYS, id="every_agg"),
         # The aggregated input is the join's left one.
         pytest.param(
             lambda: _lineitem()
@@ -250,7 +250,7 @@ def test_q3_matches_pandas(shuffle_v2):
             ["o_key", "l_flag"],
             id="key_from_aggregated_input",
         ),
-        # Both inputs name the key alike.
+        # Both inputs name the key alike, with a single-string groupby key.
         pytest.param(
             lambda: _orders()
             .rename_columns({"o_key": "key"})
@@ -260,7 +260,7 @@ def test_q3_matches_pandas(shuffle_v2):
                 join_type="inner",
                 num_partitions=NUM_PARTITIONS,
             )
-            .groupby(["key"])
+            .groupby("key")
             .aggregate(Sum(on="l_price")),
             ["key"],
             id="same_key_name",
@@ -272,6 +272,91 @@ def test_q3_matches_pandas(shuffle_v2):
             .aggregate(Sum(on="l_price"), Count()),
             ["o_key"],
             id="duplicate_keys_on_other_input",
+        ),
+        # Equi-join condition extracted into condition keys by ExtractEquiJoinKeys.
+        pytest.param(
+            lambda: _orders()
+            .join(
+                _lineitem(),
+                join_type="inner",
+                num_partitions=NUM_PARTITIONS,
+                on=("o_key",),
+                right_on=("l_key",),
+                condition=(col("o_prio") == col("l_flag")),
+            )
+            .groupby(["o_key", "o_prio"])
+            .aggregate(Sum(on="l_price"), Count()),
+            ["o_key", "o_prio"],
+            id="condition_equi_keys",
+        ),
+        # Null join keys (dropped by inner join) and an all-null group.
+        pytest.param(
+            lambda: _from_table(
+                pa.table(
+                    {
+                        "o_key": pa.array([0, 1, None, 2], pa.int64()),
+                        "o_date": pa.array([10, 20, 30, 40], pa.int64()),
+                    }
+                ),
+                num_blocks=2,
+            )
+            .join(
+                _from_table(
+                    pa.table(
+                        {
+                            "l_key": pa.array([0, 0, 1, 1, None, None], pa.int64()),
+                            "l_price": pa.array(
+                                [1.0, 2.0, None, None, 5.0, 6.0], pa.float64()
+                            ),
+                        }
+                    ),
+                    num_blocks=2,
+                ),
+                join_type="inner",
+                num_partitions=NUM_PARTITIONS,
+                on=("o_key",),
+                right_on=("l_key",),
+            )
+            .groupby(["o_key", "o_date"])
+            .aggregate(
+                Sum(on="l_price"),
+                Mean(on="l_price"),
+                Min(on="l_price"),
+                Max(on="l_price"),
+                Count(),
+                Count(on="l_price", ignore_nulls=True, alias_name="non_null"),
+                MissingValuePercentage(on="l_price"),
+                ZeroPercentage(on="l_price"),
+            ),
+            ["o_key", "o_date"],
+            id="null_keys_and_all_null_group",
+        ),
+        # Full TPC-H q3 three-way join shape: (customer ⋈ orders) ⋈ lineitem,
+        # joining customer->orders on one key and orders->lineitem on another.
+        pytest.param(
+            lambda: _from_table(
+                pa.table({"c_custkey": np.arange(4), "c_seg": np.arange(4) % 2}),
+                num_blocks=2,
+            )
+            .join(
+                _orders(),
+                join_type="inner",
+                num_partitions=NUM_PARTITIONS,
+                on=("c_custkey",),
+                right_on=("o_date",),
+            )
+            .join(
+                _lineitem(),
+                join_type="inner",
+                num_partitions=NUM_PARTITIONS,
+                on=("o_key",),
+                right_on=("l_key",),
+            )
+            .with_column("revenue", REVENUE)
+            .groupby(["o_key", "c_custkey", "o_prio"])
+            .aggregate(Sum(on="revenue", alias_name="revenue")),
+            ["o_key", "c_custkey", "o_prio"],
+            id="three_way_join_q3",
         ),
     ],
 )
@@ -373,6 +458,90 @@ def test_rule_does_not_rewrite_its_own_output(shuffle_v2):
             .aggregate(Sum(on="x")),
             id="non_idempotent_expression",
         ),
+        # Suffixes on the join could change when columns are dropped.
+        pytest.param(
+            lambda: _orders()
+            .join(
+                _lineitem(),
+                join_type="inner",
+                num_partitions=NUM_PARTITIONS,
+                on=("o_key",),
+                right_on=("l_key",),
+                left_suffix="_l",
+            )
+            .groupby(["o_key"])
+            .aggregate(Sum(on="l_price")),
+            id="join_suffix",
+        ),
+        # Non-equi residual condition stays on the join.
+        pytest.param(
+            lambda: _orders()
+            .join(
+                _lineitem(),
+                join_type="inner",
+                num_partitions=NUM_PARTITIONS,
+                on=("o_key",),
+                right_on=("l_key",),
+                condition=(col("o_prio") < col("l_flag")),
+            )
+            .groupby(["o_key"])
+            .aggregate(Sum(on="l_price")),
+            id="residual_condition",
+        ),
+        # Partial-state column name clashes with the other join input (kept as
+        # a group-by key so ProjectionPushdown does not prune it beforehand).
+        pytest.param(
+            lambda: _orders()
+            .with_column("__agg0_sum", col("o_date"))
+            .join(
+                _lineitem(),
+                join_type="inner",
+                num_partitions=NUM_PARTITIONS,
+                on=("o_key",),
+                right_on=("l_key",),
+            )
+            .groupby(["o_key", "__agg0_sum"])
+            .aggregate(Sum(on="l_price")),
+            id="state_column_clash",
+        ),
+        # Aggregating a column that is also a partial group-by key.
+        pytest.param(
+            lambda: _join().groupby(["o_key", "l_flag"]).aggregate(Sum(on="l_flag")),
+            id="target_is_partial_key",
+        ),
+        # Project modifies a group-by key instead of preserving it.
+        pytest.param(
+            lambda: _join()
+            .with_column("o_date", col("o_date") + 1)
+            .groupby(["o_key", "o_date"])
+            .aggregate(Sum(on="l_price")),
+            id="project_modifies_group_key",
+        ),
+        # Invalid join with colliding payload columns and no suffixes must stay
+        # failing rather than having the collision pruned away.
+        pytest.param(
+            lambda: _orders()
+            .with_column("dup", col("o_date"))
+            .join(
+                _lineitem().with_column("dup", col("l_flag")),
+                join_type="inner",
+                num_partitions=NUM_PARTITIONS,
+                on=("o_key",),
+                right_on=("l_key",),
+            )
+            .groupby(["o_key"])
+            .aggregate(Sum(on="l_price")),
+            id="invalid_colliding_join_no_suffix",
+        ),
+        # Invalid Project referencing the coalesced-away right join key must
+        # not be pushed onto the right input where that column exists.
+        pytest.param(
+            lambda: _join()
+            .with_column("bad", col("l_key") * col("l_price"))
+            .groupby(["o_key"])
+            .aggregate(Sum(on="bad")),
+            id="invalid_coalesced_right_key_ref",
+        ),
     ],
 )
 def test_not_applied(shuffle_v2, build: Callable[[], Dataset]):
@@ -382,15 +551,35 @@ def test_not_applied(shuffle_v2, build: Callable[[], Dataset]):
     assert not any(isinstance(op, PartialAggregate) for op in dag.post_order_iter())
 
 
+def test_skipped_when_partial_aggregation_never(shuffle_v2):
+    """``partial_aggregation_mode='never'`` leaves the plan unrewritten."""
+    shuffle_v2.partial_aggregation_mode = "never"
+    dag = _optimized_dag(_q3())
+    assert isinstance(dag, Aggregate) and dag.mode is AggregateMode.COMPLETE
+    assert not any(isinstance(op, PartialAggregate) for op in dag.post_order_iter())
+
+
 def test_other_rules_do_not_cross_partial_aggregate(shuffle_v2):
     """A limit or a filter above it applies to partial rows, not input rows."""
     (partial,) = _partial_aggregates(_q3())
     limit = Limit(limit=1, input_dependencies=[partial])
+    project_then_limit = Limit(
+        limit=1,
+        input_dependencies=[
+            Project(exprs=[col("l_key")], input_dependencies=[partial])
+        ],
+    )
     predicate = Filter(predicate_expr=col("l_key") > 0, input_dependencies=[partial])
     for op in (limit, predicate):
         dag = LogicalOptimizer().optimize(LogicalPlan(op, shuffle_v2)).dag
         assert type(dag) is type(op)
         assert isinstance(dag.input_dependencies[0], PartialAggregate)
+    # Limit pushes past Project to sit directly above PartialAggregate without
+    # attempting to set per_block_limit on PartialAggregate.
+    dag = LogicalOptimizer().optimize(LogicalPlan(project_then_limit, shuffle_v2)).dag
+    assert isinstance(dag, Project)
+    assert isinstance(dag.input_dependencies[0], Limit)
+    assert isinstance(dag.input_dependencies[0].input_dependencies[0], PartialAggregate)
 
 
 # ---------------------------------------------------------------------------
@@ -426,6 +615,7 @@ def test_final_aggregate_with_its_own_shuffle(shuffle_v2_method):
     assert len(_partial_aggregates(ds)) == 1
     names = _physical_op_names(ds)
     assert any("HashAggregateMap" in name for name in names)
+    # mode=final only appears on the shuffle-skipped local HashAggregate op.
     assert not any("mode=final" in name for name in names)
     _assert_same_result(ds, _without_rule(build), GROUP_KEYS)
 

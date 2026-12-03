@@ -9,6 +9,7 @@ from ray.data._internal.logical.operators import (
     AbstractOneToOne,
     Download,
     Limit,
+    PartialAggregate,
     Project,
     Read,
     ReadFiles,
@@ -236,6 +237,8 @@ class LimitPushdownRule(Rule):
     ) -> LogicalOperator:
         """Apply per-block limit to operators that support it."""
         if isinstance(op, AbstractMap):
+            if isinstance(op, PartialAggregate):
+                return op
             if is_dataclass(op):
                 if isinstance(op, Read):
                     return replace(

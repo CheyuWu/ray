@@ -332,8 +332,8 @@ class Aggregate(AbstractAllToAll, LogicalOperatorSupportsProjectionPassThrough):
     def required_input_columns(
         self, required_output_columns: Optional[Set[str]]
     ) -> Optional[List[Optional[Set[str]]]]:
-        keys = self.key if isinstance(self.key, list) else [self.key]
-        required = {key for key in keys if key is not None}
+        key_columns = SortKey(self.key).get_columns()
+        required = set(key_columns)
         if self.mode is AggregateMode.FINAL:
             # The keys and every aggregation's partial state.
             from ray.data._internal.execution.operators.hash_aggregate_v2 import (
@@ -341,7 +341,7 @@ class Aggregate(AbstractAllToAll, LogicalOperatorSupportsProjectionPassThrough):
                 _partial_state_specs,
             )
 
-            unpacked = _partial_state_specs(tuple(sorted(required)), tuple(self.aggs))
+            unpacked = _partial_state_specs(tuple(key_columns), tuple(self.aggs))
             if unpacked is None:
                 return None
             _, specs = unpacked

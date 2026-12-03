@@ -3,6 +3,7 @@ from typing import Dict, List, Optional, Set, Tuple, Type
 
 from ray.data._internal.compute import TaskPoolStrategy
 from ray.data._internal.execution.operators.hash_aggregate_v2 import (
+    PartialAggMode,
     _partial_state_columns,
     _partial_state_specs,
 )
@@ -77,8 +78,13 @@ class EagerAggregation(Rule):
 
     def apply(self, plan: Plan) -> Plan:
         assert isinstance(plan, LogicalPlan)
-        # Only SHUFFLE_V2 plans an Aggregate in FINAL mode.
-        if plan.context.shuffle_strategy != ShuffleStrategy.SHUFFLE_V2:
+        # Only SHUFFLE_V2 plans an Aggregate in FINAL mode. Skipping when
+        # partial aggregation is disabled ("never") avoids widening rows into
+        # partial-state columns without collapsing any rows before the join.
+        if (
+            plan.context.shuffle_strategy != ShuffleStrategy.SHUFFLE_V2
+            or plan.context.partial_aggregation_mode == PartialAggMode.NEVER
+        ):
             return plan
         dag = plan.dag._apply_transform(self._rewrite)
         if dag is plan.dag:
@@ -131,12 +137,22 @@ def _push_partial_aggregate_below_join(aggregate: Aggregate) -> Optional[Aggrega
     if target_exprs is None:
         return None
 
+    # Fail closed if the join itself can't be inferred (e.g. colliding columns
+    # without suffixes), so invalid joins keep failing instead of having
+    # colliding columns pruned away by PartialAggregate.
+    join_schema = join.infer_schema()
+    if join_schema is None:
+        return None
     side_columns = join.output_to_input_columns()
     if side_columns is None:
         return None
     referenced: Set[str] = set()
     for expr in target_exprs.values():
         referenced.update(get_column_references(expr))
+    # Every referenced column must exist in the join's output (e.g. not a
+    # coalesced-away right join key that only exists on the right input).
+    if not referenced <= set(join_schema.names):
+        return None
     side = _only_side_providing(referenced, side_columns)
     if side is None:
         return None
@@ -193,11 +209,14 @@ def _push_partial_aggregate_below_join(aggregate: Aggregate) -> Optional[Aggrega
         return None
     if not (set(keys) | state_columns) <= set(joined_schema.names):
         return None
+    output_schema = aggregate.infer_schema()
+    if output_schema is None:
+        return None
 
     return replace(
         aggregate,
         mode=AggregateMode.FINAL,
-        output_schema=aggregate.infer_schema(),
+        output_schema=output_schema,
         input_dependencies=[new_join],
     )
 

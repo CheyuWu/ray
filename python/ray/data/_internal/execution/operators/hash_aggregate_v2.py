@@ -189,16 +189,14 @@ def _aggregate_raw_rows(
     """Groups ``table``'s raw rows by ``keys`` into each agg's ``__agg{i}_*``
     columns (e.g. sum and count for Mean). Returns the table and those names."""
     agg_specs: List[tuple] = []
-    comps: List[Tuple[str, ...]] = []
+    comps = _partial_state_columns(specs)
     kernel_names: List[str] = []
     grouped_aggs = []
-    for i, (agg, spec) in enumerate(zip(aggs, specs)):
+    for i, (agg, spec, agg_comps) in enumerate(zip(aggs, specs, comps)):
         col = agg.get_target_column()
         opts = arrow_agg_options(agg._ignore_nulls)
         if spec.prep is not None:
             table = spec.prep(i, col, table)
-        agg_comps = tuple(f"__agg{i}_{c}" for c in spec.components)
-        comps.append(agg_comps)
         if spec.grouped_raw is not None:
             grouped_aggs.append((i, spec.grouped_raw, col, opts, agg_comps))
         else:
@@ -410,7 +408,7 @@ def _make_partial_aggregating_block_fn(
         block_schema = BlockAccessor.for_block(block).schema()
         for agg in aggs:
             agg._validate(block_schema)
-        if _should_skip_partial_aggregation(block, keys, policy):
+        if block.num_rows > 0 and _should_skip_partial_aggregation(block, keys, policy):
             # Nearly unique keys: one state row per input row, no hashing.
             return _raw_rows_to_partials(block, keys, aggs, specs)
         # An empty block comes out empty, with the state columns.
@@ -746,12 +744,7 @@ def _make_vectorized_aggregating_reduce_fn(
 
     # Partial-state column layout (reduction queries only).
     comps: List[Tuple[str, ...]] = (
-        []
-        if has_collection
-        else [
-            tuple(f"__agg{i}_{c}" for c in spec.components)
-            for i, spec in enumerate(specs)
-        ]
+        [] if has_collection else _partial_state_columns(specs)
     )
     # Every partial shard has this column; raw shards (from map tasks that
     # skipped partial aggregation) never do.
